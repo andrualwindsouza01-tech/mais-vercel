@@ -1,0 +1,96 @@
+# Namma Kalike — School Portal
+
+A clean, lightweight academic portal for **Students**, **Lecturers**, and **Administrators** with dual **PostgreSQL / SQLite** database support for reliable local and external deployment.
+
+## Features
+
+- **Role portals**: Student, Lecturer, and Administrator workspaces with clean original Namma Kalike styling.
+- **Core academics**: Curriculum & electives (2 per semester), course registrations, timetable (list & weekly grid toggle, `08:00–14:00` conflict check), attendance with per-subject `<75%` warnings, marks & grade report PDF, and student advising roster.
+- **School essentials**: Notice board (pinned/priority notices), shared school calendar (Month & Agenda views + `.ics` export), exam schedules (room clash detection + Hall Ticket PDF), simple semester fee ledger (`₹` INR + Receipt PDF), and weekly course materials with downloadable Syllabus PDF.
+- **Administration**: Public course registration / inquiry review, account CRUD, lecturer course assignments, password reset, elective window toggle, and portal branding/announcement settings.
+
+## Local Startup (SQLite Default)
+
+```powershell
+docker compose up --build -d
+```
+
+- Frontend: `http://localhost:5173`
+- Backend API: `http://localhost:3000/api/health`
+
+### Demo Accounts (local testing only)
+
+| Role | Portal ID | Password |
+| --- | --- | --- |
+| Student | `4NK25IM001` or `4NK25IM002` | `student123` |
+| Lecturer | `BLEC001` or `MLEC001` | `lecturer123` |
+| Admin | `ADMIN001` | `admin123` |
+
+## Vercel Full-Stack Deployment
+
+This repository is configured to deploy both the Vite React frontend (`frontend/dist`) and the Express API (`api/index.js`) together as a single Vercel project via [`vercel.json`](vercel.json):
+
+1. **Provision PostgreSQL**: Connect a managed PostgreSQL database (Neon, Supabase, or Vercel Postgres) and set `DATABASE_URL` (or `POSTGRES_URL`) in Vercel Environment Variables.
+2. **Configure Environment Variables in Vercel**:
+   - `DATABASE_URL` (or `POSTGRES_URL`): PostgreSQL connection string (`?sslmode=require`).
+   - `JWT_SECRET`: Long random secret (32+ characters).
+   - `SEED_DEMO_ACCOUNTS`: `true` (default — seeds all curriculum courses, demo accounts, assignments, timetables, attendance, lecturer attendance, marks, exams, course materials, notices, calendar events, fee records, submissions, feedback, support tickets, leave requests, and public inquiries automatically on first cold start) or `false` (seeds curriculum only).
+3. **Manual / Pre-Deploy Seed (optional)**:
+   ```powershell
+   $env:DATABASE_URL="postgresql://user:password@host:5432/namma_kalike?sslmode=require"
+   npm run seed
+   ```
+   Or seed curriculum only (no demo accounts/records):
+   ```powershell
+   npm run seed:no-demo
+   ```
+4. **Deploy**: Push to GitHub and import into Vercel, or run `vercel --prod`. All `/api/*` routes map to `api/index.js`, and SPA routes fall back to `index.html`.
+
+## External Deployment & SQL Fix
+
+Previous SQLite-only deployments failed externally because cloud hosts wipe local disk on restart, reject WAL `-shm` files on network mounts, lock under concurrent requests, or expect a managed PostgreSQL `DATABASE_URL`.
+
+This project now supports **both** cleanly via [`backend/db.js`](backend/db.js):
+
+### Option 1: External PostgreSQL (Recommended for Render, Railway, Neon, Supabase, Fly.io, Cloud Run)
+Set `DATABASE_URL` in your host's environment variables (see [`backend/.env.example`](backend/.env.example)):
+
+```env
+DATABASE_URL=postgresql://user:password@host:5432/namma_kalike?sslmode=require
+JWT_SECRET=your-long-random-secret-at-least-32-chars
+SEED_DEMO_ACCOUNTS=false
+CORS_ORIGIN=https://your-frontend-domain.example
+```
+
+- Uses pure-JS `pg` (no native SQLite C++ build required when connecting to Postgres).
+- Automatically enables TLS for remote hosts, retries cold connections, creates schema tables, and shuts down cleanly on `SIGTERM`/`SIGINT`.
+- Run with Docker PostgreSQL locally using:
+  ```powershell
+  docker compose -f compose.yaml -f compose.postgres.yaml up --build -d
+  ```
+
+### Option 2: SQLite on Persistent Disk
+Leave `DATABASE_URL` unset and mount a persistent disk to `DATABASE_PATH`:
+- Enables `busy_timeout = 5000` to prevent `SQLITE_BUSY` lock errors.
+- Uses `SQLITE_JOURNAL_MODE=WAL` by default and automatically falls back to `DELETE` mode on restricted/NFS/FUSE mounts.
+- Checkpoints WAL cleanly during graceful shutdown.
+
+### Split Frontend / Backend Hosting
+When deploying the frontend separately (e.g. Vercel / Netlify) from the API (e.g. Render / Railway):
+- Set `VITE_API_URL=https://your-api-domain.example` when building the frontend.
+- Set `CORS_ORIGIN=https://your-frontend-domain.example` on the API.
+
+### First Production Admin Account
+```powershell
+docker compose exec api node backend/server.js create-admin ADM001 "Portal Administrator" "strong-password-12-chars+"
+```
+
+## Verification
+
+```powershell
+# Run API tests inside the running container
+docker compose exec -T api npm --prefix backend test
+
+# Build frontend for production
+docker compose exec -T frontend npm run build
+```

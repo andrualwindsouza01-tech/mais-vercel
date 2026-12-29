@@ -1,0 +1,14 @@
+**/node_modules
+frontend/dist
+backend/data
+backend/tests
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+.env.*
+!.env.example
+compose.yaml
+compose.postgres.yaml
+credentials.txt
+Mais______
