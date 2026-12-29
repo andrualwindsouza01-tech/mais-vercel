@@ -30,11 +30,10 @@ docker compose up --build -d
 
 This repository is configured to deploy both the Vite React frontend (`frontend/dist`) and the Express API (`api/index.js`) together as a single Vercel project via [`vercel.json`](vercel.json):
 
-1. **Provision PostgreSQL**: Connect a managed PostgreSQL database (Neon, Supabase, or Vercel Postgres) and set `DATABASE_URL` (or `POSTGRES_URL`) in Vercel Environment Variables.
-2. **Configure Environment Variables in Vercel**:
-   - `DATABASE_URL` (or `POSTGRES_URL`): PostgreSQL connection string (`?sslmode=require`).
-   - `JWT_SECRET`: Long random secret (32+ characters).
-   - `SEED_DEMO_ACCOUNTS`: `true` (default — seeds all curriculum courses, demo accounts, assignments, timetables, attendance, lecturer attendance, marks, exams, course materials, notices, calendar events, fee records, submissions, feedback, support tickets, leave requests, and public inquiries automatically on first cold start) or `false` (seeds curriculum only).
+1. **Provision PostgreSQL (Recommended for persistent writes)**: Connect a managed PostgreSQL database (Neon, Supabase, or Vercel Postgres) and set `DATABASE_URL` (or `POSTGRES_URL`) in Vercel Environment Variables. If omitted, the app falls back to `/tmp/namma-kalike.sqlite` on Vercel for ephemeral internal evaluation.
+2. **Environment Variables (Preconfigured for Internal Evaluation)**:
+   - `SEED_DEMO_ACCOUNTS`: Set to `true` in [`vercel.json`](vercel.json) — seeds all curriculum courses, 116 demo accounts, lecturer assignments, timetables, attendance, lecturer attendance, marks, exams, course materials, notices, calendar events, fee records, submissions, feedback, support tickets, leave requests, and public inquiries automatically on first cold start.
+   - `JWT_SECRET`: Preconfigured in [`vercel.json`](vercel.json) for internal evaluation (override in Vercel Environment Variables for production).
 3. **Manual / Pre-Deploy Seed (optional)**:
    ```powershell
    $env:DATABASE_URL="postgresql://user:password@host:5432/namma_kalike?sslmode=require"

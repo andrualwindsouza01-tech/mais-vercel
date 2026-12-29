@@ -1,7 +1,10 @@
 const crypto = require('node:crypto');
+const { promisify } = require('node:util');
 const curriculumData = require('./curriculum-data.js');
 const demoAccounts = require('./demo-accounts.js');
 const db = require('./db.js');
+
+const scryptAsync = promisify(crypto.scrypt);
 
 const facultyNames = { IM: 'Informatics', MC: 'Mechanics', AU: 'Automobile', EC: 'Economics' };
 const facultyCodes = Object.fromEntries(Object.entries(facultyNames).map(([code, name]) => [name, code]));
@@ -10,6 +13,12 @@ function passwordHash(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${hash}`;
+}
+
+async function passwordHashAsync(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scryptAsync(password, salt, 64);
+  return `${salt}:${derived.toString('hex')}`;
 }
 
 function passwordMatches(password, storedHash) {
@@ -117,6 +126,19 @@ async function seedDemoAccounts() {
   );
   const existingMap = new Map(existingRows.map((row) => [row.id, row]));
 
+  // Pre-hash passwords in parallel on the libuv pool to keep serverless cold starts fast
+  const hashedPasswords = new Map();
+  await Promise.all(
+    demoAccounts
+      .filter((account) => {
+        const stored = existingMap.get(account.id);
+        return !stored || (stored.name === account.name && stored.role === account.role && !stored.active);
+      })
+      .map(async (account) => {
+        hashedPasswords.set(account.id, await passwordHashAsync(account.password));
+      })
+  );
+
   await db.transaction(async () => {
     for (const account of demoAccounts) {
       const stored = existingMap.get(account.id);
@@ -125,7 +147,7 @@ async function seedDemoAccounts() {
           console.warn(`[seed] Skipping demo account ${account.id}; belongs to a different user.`);
         } else {
           if (!stored.active) {
-            await db.run('UPDATE accounts SET password_hash = ?, active = 1 WHERE id = ?', [passwordHash(account.password), account.id]);
+            await db.run('UPDATE accounts SET password_hash = ?, active = 1 WHERE id = ?', [hashedPasswords.get(account.id), account.id]);
           }
           if (account.email && !stored.email) {
             await db.run('UPDATE accounts SET email = ? WHERE id = ?', [account.email, account.id]);
@@ -139,7 +161,7 @@ async function seedDemoAccounts() {
            program, student_number, enrollment_status, admission_year, staff_number, created_at, active)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         [
-          account.id, account.name, account.role, passwordHash(account.password),
+          account.id, account.name, account.role, hashedPasswords.get(account.id),
           account.degreeLevel || null, account.faculty || null, account.facultyCode || null,
           account.email || null, account.program || null, account.studentNumber || null,
           account.enrollmentStatus || null, account.admissionYear || null, account.staffNumber || null,

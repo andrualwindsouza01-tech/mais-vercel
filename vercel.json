@@ -1,11 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "npm install --prefix backend --omit=dev --omit=optional && npm install --prefix frontend",
+  "installCommand": "npm install --prefix backend --omit=dev && npm install --prefix frontend",
   "buildCommand": "npm run build --prefix frontend",
   "outputDirectory": "frontend/dist",
+  "env": {
+    "SEED_DEMO_ACCOUNTS": "true",
+    "JWT_SECRET": "c0438e50c80e60d69492f7722c6c80d4a04e360f5c07dd5d433e020af8a18f4b"
+  },
   "functions": {
     "api/index.js": {
-      "maxDuration": 30,
       "includeFiles": "backend/**"
     }
   },
