@@ -30,7 +30,27 @@ try {
 
 let pgPool = null;
 let sqliteDb = null;
+let sqliteDriver = null;
 let schemaInitialized = false;
+
+function cleanSqlParams(params = []) {
+  return params.map((value) => {
+    if (value === undefined) return null;
+    if (typeof value === 'boolean') return value ? 1 : 0;
+    return value;
+  });
+}
+
+function persistSqlJs() {
+  if (sqliteDriver !== 'sql.js' || !sqliteDb) return;
+  try {
+    const data = sqliteDb.export();
+    fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+    fs.writeFileSync(databasePath, Buffer.from(data));
+  } catch (err) {
+    console.warn(`[db] Could not persist sql.js snapshot to ${databasePath}: ${err.message}`);
+  }
+}
 
 function convertPlaceholders(sql) {
   let out = '';
@@ -82,39 +102,51 @@ function resolvePgSsl(urlStr) {
   return false;
 }
 
-function openSqlite() {
+async function openSqlite() {
   if (sqliteDb) return sqliteDb;
-  let Database;
-  try {
-    Database = require('better-sqlite3');
-  } catch (err) {
-    const vercelHint = isVercel
-      ? ' Vercel serverless functions require PostgreSQL: connect a Neon/Supabase/Vercel Postgres integration and set DATABASE_URL (or POSTGRES_URL).'
-      : '';
-    throw new Error(
-      `SQLite driver (better-sqlite3) is unavailable.${vercelHint} Either set DATABASE_URL to a PostgreSQL connection string, or install build tools and reinstall better-sqlite3. Details: ${err.message}`
-    );
-  }
-
   const parentDir = path.dirname(databasePath);
   fs.mkdirSync(parentDir, { recursive: true });
 
-  const instance = new Database(databasePath);
-  instance.pragma('busy_timeout = 5000');
-  instance.pragma('foreign_keys = ON');
-
-  const desiredMode = (process.env.SQLITE_JOURNAL_MODE || 'WAL').trim().toUpperCase();
   try {
-    instance.pragma(`journal_mode = ${desiredMode}`);
-    instance.pragma(desiredMode === 'WAL' ? 'synchronous = NORMAL' : 'synchronous = FULL');
-  } catch (err) {
-    console.warn(`[db] SQLite journal_mode=${desiredMode} failed (${err.message}); falling back to DELETE mode for network/restricted filesystem compatibility.`);
-    instance.pragma('journal_mode = DELETE');
-    instance.pragma('synchronous = FULL');
-  }
+    const Database = require('better-sqlite3');
+    const instance = new Database(databasePath);
+    instance.pragma('busy_timeout = 5000');
+    instance.pragma('foreign_keys = ON');
 
-  sqliteDb = instance;
-  return sqliteDb;
+    const desiredMode = (process.env.SQLITE_JOURNAL_MODE || 'WAL').trim().toUpperCase();
+    try {
+      instance.pragma(`journal_mode = ${desiredMode}`);
+      instance.pragma(desiredMode === 'WAL' ? 'synchronous = NORMAL' : 'synchronous = FULL');
+    } catch (err) {
+      console.warn(`[db] SQLite journal_mode=${desiredMode} failed (${err.message}); falling back to DELETE mode for network/restricted filesystem compatibility.`);
+      instance.pragma('journal_mode = DELETE');
+      instance.pragma('synchronous = FULL');
+    }
+
+    sqliteDriver = 'better-sqlite3';
+    sqliteDb = instance;
+    return sqliteDb;
+  } catch (nativeErr) {
+    let initSqlJs;
+    try {
+      initSqlJs = require('sql.js');
+    } catch (wasmErr) {
+      throw new Error(
+        `No SQLite driver available (better-sqlite3: ${nativeErr.message}; sql.js: ${wasmErr.message}). Set DATABASE_URL to a PostgreSQL connection string or install dependencies.`
+      );
+    }
+
+    const wasmPath = require.resolve('sql.js/dist/sql-wasm.wasm');
+    const wasmBinary = fs.readFileSync(wasmPath);
+    const SQL = await initSqlJs({ wasmBinary });
+    const initialData = fs.existsSync(databasePath) ? fs.readFileSync(databasePath) : null;
+    const instance = initialData ? new SQL.Database(initialData) : new SQL.Database();
+    instance.exec('PRAGMA foreign_keys = ON;');
+    sqliteDriver = 'sql.js';
+    sqliteDb = instance;
+    console.warn(`[db] Using pure-JS sql.js SQLite fallback at ${databasePath} (better-sqlite3 unavailable: ${nativeErr.message}).`);
+    return sqliteDb;
+  }
 }
 
 async function openPostgres() {
@@ -156,6 +188,15 @@ async function get(sql, params = []) {
     const res = await client.query(convertPlaceholders(sql), params);
     return res.rows[0] || undefined;
   }
+  if (sqliteDriver === 'sql.js') {
+    const stmt = sqliteDb.prepare(sql);
+    try {
+      if (params.length) stmt.bind(cleanSqlParams(params));
+      return stmt.step() ? stmt.getAsObject() : undefined;
+    } finally {
+      stmt.free();
+    }
+  }
   return sqliteDb.prepare(sql).get(...params);
 }
 
@@ -164,6 +205,17 @@ async function all(sql, params = []) {
     const client = txStorage.getStore() || pgPool;
     const res = await client.query(convertPlaceholders(sql), params);
     return res.rows;
+  }
+  if (sqliteDriver === 'sql.js') {
+    const stmt = sqliteDb.prepare(sql);
+    try {
+      if (params.length) stmt.bind(cleanSqlParams(params));
+      const rows = [];
+      while (stmt.step()) rows.push(stmt.getAsObject());
+      return rows;
+    } finally {
+      stmt.free();
+    }
   }
   return sqliteDb.prepare(sql).all(...params);
 }
@@ -176,6 +228,23 @@ async function run(sql, params = []) {
       changes: res.rowCount || 0,
       lastInsertRowid: res.rows?.[0]?.id ?? null,
     };
+  }
+  if (sqliteDriver === 'sql.js') {
+    sqliteDb.run(sql, params.length ? cleanSqlParams(params) : undefined);
+    const changes = sqliteDb.getRowsModified();
+    let lastInsertRowid = null;
+    if (/^\s*INSERT\b/i.test(sql)) {
+      const stmt = sqliteDb.prepare('SELECT last_insert_rowid() AS id');
+      try {
+        if (stmt.step()) lastInsertRowid = Number(stmt.getAsObject().id);
+      } finally {
+        stmt.free();
+      }
+    }
+    if (!txStorage.getStore() && !/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+      persistSqlJs();
+    }
+    return { changes, lastInsertRowid };
   }
   const info = sqliteDb.prepare(sql).run(...params);
   return {
@@ -200,6 +269,9 @@ async function exec(sql) {
     return;
   }
   sqliteDb.exec(sql);
+  if (sqliteDriver === 'sql.js' && !txStorage.getStore()) {
+    persistSqlJs();
+  }
 }
 
 async function transaction(fn) {
@@ -223,6 +295,7 @@ async function transaction(fn) {
   try {
     const result = await txStorage.run(sqliteDb, fn);
     sqliteDb.exec('COMMIT');
+    if (sqliteDriver === 'sql.js') persistSqlJs();
     return result;
   } catch (err) {
     try {
@@ -239,9 +312,9 @@ async function ensureColumn(table, column, definition) {
     await exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${definition}`);
     return;
   }
-  const cols = sqliteDb.prepare(`PRAGMA table_info(${table})`).all();
+  const cols = await all(`PRAGMA table_info(${table})`);
   if (!cols.some((c) => c.name === column)) {
-    sqliteDb.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    await exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 }
 
@@ -547,7 +620,7 @@ async function init() {
   if (isPostgres) {
     await openPostgres();
   } else {
-    openSqlite();
+    await openSqlite();
   }
   if (!schemaInitialized) {
     await initSchema();
@@ -561,9 +634,13 @@ async function health() {
   if (isPostgres) {
     return { status: 'ok', database: 'postgres' };
   }
+  if (sqliteDriver === 'sql.js') {
+    const sizeBytes = fs.existsSync(databasePath) ? fs.statSync(databasePath).size : 0;
+    return { status: 'ok', database: 'sqlite', driver: 'sql.js', journalMode: 'MEMORY', sizeBytes };
+  }
   const j = sqliteDb.pragma('journal_mode', { simple: true });
   const sizeBytes = fs.existsSync(databasePath) ? fs.statSync(databasePath).size : 0;
-  return { status: 'ok', database: 'sqlite', journalMode: String(j).toUpperCase(), sizeBytes };
+  return { status: 'ok', database: 'sqlite', driver: 'better-sqlite3', journalMode: String(j).toUpperCase(), sizeBytes };
 }
 
 async function close() {
@@ -573,13 +650,18 @@ async function close() {
     pgPool = null;
   }
   if (sqliteDb) {
-    try {
-      sqliteDb.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {
-      // ignore if not in WAL mode
+    if (sqliteDriver === 'sql.js') {
+      persistSqlJs();
+    } else {
+      try {
+        sqliteDb.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {
+        // ignore if not in WAL mode
+      }
     }
     sqliteDb.close();
     sqliteDb = null;
+    sqliteDriver = null;
   }
 }
 
